@@ -1,57 +1,508 @@
 import os
 import json
+import time
 import logging
+from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
-from ytmusicapi import YTMusic
-from backend.services.storage import TrackItem, YTMUSIC_AUTH_FILE, get_settings, save_settings
+from ytmusicapi import YTMusic, OAuthCredentials
+from ytmusicapi.auth.oauth import RefreshingToken
+from backend.services.storage import (
+    TrackItem,
+    YTMUSIC_AUTH_FILE,
+    YTMUSIC_OAUTH_FILE,
+    get_settings,
+    save_settings,
+)
 
 logger = logging.getLogger(__name__)
 
+
+def parse_oauth_client_json(raw_json: str) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Extracts (client_id, client_secret) from a Google Cloud Console downloaded
+    client_secret_*.json string (handles 'installed', 'web', or flat object).
+    """
+    data = json.loads(raw_json)
+    if not isinstance(data, dict):
+        return None, None
+    section = data.get("installed") or data.get("web") or data
+    if isinstance(section, dict):
+        cid = str(section.get("client_id", "")).strip()
+        csec = str(section.get("client_secret", "")).strip()
+        return cid or None, csec or None
+    return None, None
+
+
 class YTMusicSyncService:
+    TV_CLIENT_NAME = "TVHTML5"
+    TV_CLIENT_VERSION = "7.20250101.00.00"
+
     def __init__(self):
         self._ytmusic: Optional[YTMusic] = None
+        self._search_ytmusic: Optional[YTMusic] = None
+        self._auth_mode: str = "none"  # "oauth" | "browser" | "none"
+        self._pending_oauth: Optional[Dict[str, Any]] = None
         self._init_client()
 
-    def _get_active_auth_file(self) -> Optional[str]:
+    def _get_active_browser_auth_file(self) -> Optional[str]:
         candidates = [
             YTMUSIC_AUTH_FILE,
             os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "data", "ytmusic_auth.json"),
             os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "ytmusic_auth.json"),
-            os.path.join(os.path.dirname(YTMUSIC_AUTH_FILE), "oauth.json"),
-            os.path.join(os.getcwd(), "oauth.json"),
-            os.path.join(os.getcwd(), "data", "oauth.json")
         ]
         for path in candidates:
             if os.path.exists(path) and os.path.getsize(path) > 10:
                 return path
         return None
 
-    def _init_client(self):
-        auth_file = self._get_active_auth_file()
-        if auth_file:
-            try:
-                self._ytmusic = YTMusic(auth_file)
-            except Exception as e:
-                logger.warning(f"Failed to initialize YTMusic with auth file {auth_file}: {e}")
-                self._ytmusic = None
+    def _get_active_oauth_file(self) -> Optional[str]:
+        candidates = [
+            YTMUSIC_OAUTH_FILE,
+            os.path.join(os.path.dirname(YTMUSIC_AUTH_FILE), "oauth.json"),
+            os.path.join(os.getcwd(), "oauth.json"),
+            os.path.join(os.getcwd(), "data", "oauth.json"),
+        ]
+        for path in candidates:
+            if os.path.exists(path) and os.path.getsize(path) > 10:
+                return path
+        return None
+
+    def _build_authenticated_client(self) -> Tuple[Optional[YTMusic], str]:
+        """
+        Creates an authenticated YTMusic client using the preferred/available auth mode.
+        Returns (client, auth_mode).
+        """
+        settings = get_settings()
+        preferred = getattr(settings, "ytmusic_auth_method", "oauth") or "oauth"
+
+        def try_oauth() -> Optional[YTMusic]:
+            oauth_file = self._get_active_oauth_file()
+            cid = (settings.ytmusic_oauth_client_id or "").strip()
+            csec = (settings.ytmusic_oauth_client_secret or "").strip()
+            if oauth_file and cid and csec:
+                try:
+                    creds = OAuthCredentials(client_id=cid, client_secret=csec)
+                    yt = YTMusic(oauth_file, oauth_credentials=creds)
+                    # YouTube Music InnerTube enforces TVHTML5 client for TV Device OAuth tokens
+                    yt.context["context"]["client"]["clientName"] = self.TV_CLIENT_NAME
+                    yt.context["context"]["client"]["clientVersion"] = self.TV_CLIENT_VERSION
+                    return yt
+                except Exception as e:
+                    logger.warning(f"Failed to initialize YTMusic with OAuth file {oauth_file}: {e}")
+            return None
+
+        def try_browser() -> Optional[YTMusic]:
+            browser_file = self._get_active_browser_auth_file()
+            if browser_file:
+                try:
+                    return YTMusic(browser_file)
+                except Exception as e:
+                    logger.warning(f"Failed to initialize YTMusic with browser auth file {browser_file}: {e}")
+            return None
+
+        if preferred == "browser":
+            client = try_browser()
+            if client:
+                return client, "browser"
+            client = try_oauth()
+            if client:
+                return client, "oauth"
         else:
+            client = try_oauth()
+            if client:
+                return client, "oauth"
+            client = try_browser()
+            if client:
+                return client, "browser"
+
+        return None, "none"
+
+    def _init_client(self):
+        client, mode = self._build_authenticated_client()
+        if client:
+            self._ytmusic = client
+            self._auth_mode = mode
+        else:
+            self._auth_mode = "none"
             # Anonymous search fallback
             try:
                 self._ytmusic = YTMusic()
             except Exception:
                 self._ytmusic = None
 
+        # Always keep an anonymous WEB_REMIX client for fast, unlimited native song search
+        if not self._search_ytmusic:
+            try:
+                self._search_ytmusic = YTMusic()
+            except Exception:
+                self._search_ytmusic = None
+
+    def get_auth_mode(self) -> str:
+        return self._auth_mode
+
+    def _parse_tv_playlists(self, resp: Dict[str, Any], limit: int = 100) -> List[Dict[str, Any]]:
+        playlists: List[Dict[str, Any]] = []
+        try:
+            sections = (
+                resp.get("contents", {})
+                .get("tvBrowseRenderer", {})
+                .get("content", {})
+                .get("tvSecondaryNavRenderer", {})
+                .get("sections", [])
+            )
+            items = []
+            for sec in sections:
+                tabs = sec.get("tvSecondaryNavSectionRenderer", {}).get("tabs", [])
+                for t in tabs:
+                    tr = t.get("tabRenderer", {})
+                    if tr.get("selected") or tr.get("endpoint", {}).get("browseEndpoint", {}).get("browseId") == "FEmusic_liked_playlists":
+                        items = (
+                            tr.get("content", {})
+                            .get("tvSurfaceContentRenderer", {})
+                            .get("content", {})
+                            .get("gridRenderer", {})
+                            .get("items", [])
+                        )
+                        if items:
+                            break
+                if items:
+                    break
+
+            for it in items:
+                tile = it.get("tileRenderer", {})
+                meta = tile.get("metadata", {}).get("tileMetadataRenderer", {})
+                title = "".join(r.get("text", "") for r in meta.get("title", {}).get("runs", [])).strip()
+                bid = tile.get("onSelectCommand", {}).get("browseEndpoint", {}).get("browseId", "")
+                pid = bid[2:] if bid.startswith("VL") else bid
+                if title and pid:
+                    playlists.append({"playlistId": pid, "title": title})
+                if limit and len(playlists) >= limit:
+                    break
+        except Exception as e:
+            logger.warning(f"Failed parsing TV playlists: {e}")
+        return playlists
+
+    def _parse_tv_track_tile(self, tile: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        meta = tile.get("metadata", {}).get("tileMetadataRenderer", {})
+        title = "".join(r.get("text", "") for r in meta.get("title", {}).get("runs", [])).strip()
+        if not title:
+            return None
+        lines = meta.get("lines", [])
+        artist = ""
+        if lines:
+            artist = (
+                lines[0]
+                .get("lineRenderer", {})
+                .get("items", [{}])[0]
+                .get("lineItemRenderer", {})
+                .get("text", {})
+                .get("simpleText", "")
+                .strip()
+            )
+        vid = (
+            tile.get("onSelectCommand", {}).get("watchEndpoint", {}).get("videoId", "")
+            or tile.get("contentId", "")
+        )
+        thumbs = (
+            tile.get("header", {})
+            .get("tileHeaderRenderer", {})
+            .get("thumbnail", {})
+            .get("thumbnails", [])
+        )
+        return {
+            "title": title,
+            "artists": [{"name": artist or "Unknown Artist"}],
+            "album": {},
+            "thumbnails": thumbs,
+            "videoId": vid,
+            "duration": "",
+        }
+
+    def get_library_playlists(self, limit: int = 100) -> List[Dict[str, Any]]:
+        if not self._ytmusic:
+            self._init_client()
+        if self._auth_mode == "oauth":
+            resp = self._ytmusic._send_request("browse", {"browseId": "FEmusic_liked_playlists"})
+            return self._parse_tv_playlists(resp, limit=limit)
+        return self._ytmusic.get_library_playlists(limit=limit)
+
+    def get_liked_songs(self, limit: Optional[int] = None) -> Dict[str, Any]:
+        if not self._ytmusic:
+            self._init_client()
+        if self._auth_mode != "oauth":
+            return self._ytmusic.get_liked_songs(limit=limit)
+
+        tracks: List[Dict[str, Any]] = []
+        resp = self._ytmusic._send_request("browse", {"browseId": "VLLM"})
+        pv = (
+            resp.get("contents", {})
+            .get("tvBrowseRenderer", {})
+            .get("content", {})
+            .get("tvSurfaceContentRenderer", {})
+            .get("content", {})
+            .get("twoColumnRenderer", {})
+            .get("rightColumn", {})
+            .get("playlistVideoListRenderer", {})
+        )
+
+        def collect_tiles(tile_list):
+            for item in tile_list:
+                tr = item.get("tileRenderer")
+                if tr:
+                    parsed = self._parse_tv_track_tile(tr)
+                    if parsed:
+                        tracks.append(parsed)
+                        if limit and len(tracks) >= limit:
+                            return True
+            return False
+
+        if collect_tiles(pv.get("contents", [])):
+            return {"tracks": tracks}
+
+        continuations = pv.get("continuations", [])
+        max_pages = 250
+        page = 0
+        while continuations and page < max_pages:
+            page += 1
+            token = continuations[0].get("nextContinuationData", {}).get("continuation")
+            if not token:
+                break
+            c_resp = self._ytmusic._send_request("browse", {}, additionalParams=f"&continuation={token}&ctoken={token}")
+            cont = c_resp.get("continuationContents", {}).get("playlistVideoListContinuation", {})
+            if collect_tiles(cont.get("contents", [])):
+                break
+            continuations = cont.get("continuations", [])
+
+        return {"tracks": tracks}
+
     def is_authenticated(self) -> bool:
-        auth_file = self._get_active_auth_file()
-        if not auth_file:
+        client, mode = self._build_authenticated_client()
+        if not client or mode == "none":
+            self._auth_mode = "none"
             return False
         try:
-            yt = YTMusic(auth_file)
-            yt.get_library_playlists(limit=1)
+            if mode == "oauth":
+                resp = client._send_request("browse", {"browseId": "FEmusic_liked_playlists"})
+                if "contents" not in resp:
+                    raise ValueError("Empty response from YouTube Music OAuth browse")
+            else:
+                client.get_library_playlists(limit=1)
+            self._ytmusic = client
+            self._auth_mode = mode
             return True
         except Exception as e:
-            logger.warning(f"is_authenticated check failed: {e}")
+            logger.warning(f"is_authenticated check failed ({mode}): {e}")
             return False
+
+    def start_oauth_device_flow(
+        self,
+        client_id: Optional[str] = None,
+        client_secret: Optional[str] = None,
+        client_json: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Initiates Google TV / Limited Input Device OAuth 2.0 flow.
+        Returns user_code and verification_url for the user to approve in browser.
+        """
+        try:
+            settings = get_settings()
+
+            cid = (client_id or "").strip()
+            csec = (client_secret or "").strip()
+
+            if client_json and client_json.strip():
+                try:
+                    parsed_cid, parsed_csec = parse_oauth_client_json(client_json.strip())
+                    if parsed_cid:
+                        cid = parsed_cid
+                    if parsed_csec:
+                        csec = parsed_csec
+                except Exception as e:
+                    return {"success": False, "error": f"Invalid Google OAuth JSON file: {e}"}
+
+            # Fallback to previously saved credentials if omitted in UI
+            if not cid:
+                cid = (settings.ytmusic_oauth_client_id or "").strip()
+            if not csec:
+                csec = (settings.ytmusic_oauth_client_secret or "").strip()
+
+            if not cid or not csec:
+                return {
+                    "success": False,
+                    "error": "Please provide both Google OAuth Client ID and Client Secret (TVs and Limited Input devices type).",
+                }
+
+            # Save client credentials for future auto-refresh
+            settings.ytmusic_oauth_client_id = cid
+            settings.ytmusic_oauth_client_secret = csec
+            save_settings(settings)
+
+            creds = OAuthCredentials(client_id=cid, client_secret=csec)
+            code_data = creds.get_code()
+
+            if not isinstance(code_data, dict) or not code_data.get("device_code") or not code_data.get("user_code"):
+                err_desc = ""
+                if isinstance(code_data, dict):
+                    err_desc = code_data.get("error_description") or code_data.get("error") or str(code_data)
+                return {
+                    "success": False,
+                    "error": (
+                        f"Google rejected the OAuth client ({err_desc}). "
+                        "Make sure you enabled YouTube Data API v3 and created an OAuth Client ID of type "
+                        "'TVs and Limited Input devices'."
+                    ),
+                }
+
+            verification_url = code_data.get("verification_url", "https://www.google.com/device")
+            user_code = code_data["user_code"]
+            device_code = code_data["device_code"]
+            expires_in = int(code_data.get("expires_in", 1800))
+            interval = max(int(code_data.get("interval", 5)), 3)
+
+            self._pending_oauth = {
+                "client_id": cid,
+                "client_secret": csec,
+                "device_code": device_code,
+                "user_code": user_code,
+                "verification_url": verification_url,
+                "expires_at": time.time() + expires_in,
+                "interval": interval,
+            }
+
+            return {
+                "success": True,
+                "device_code": device_code,
+                "user_code": user_code,
+                "verification_url": verification_url,
+                "verification_url_complete": f"{verification_url}?user_code={user_code}",
+                "expires_in": expires_in,
+                "interval": interval,
+            }
+        except Exception as e:
+            logger.error(f"start_oauth_device_flow failed: {e}")
+            return {"success": False, "error": str(e)}
+
+    def poll_oauth_device_flow(self, device_code: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Polls Google OAuth token endpoint to check whether the user approved the device code.
+        """
+        pending = self._pending_oauth
+        if not pending:
+            if self._auth_mode == "oauth" and self.is_authenticated():
+                return {
+                    "status": "connected",
+                    "success": True,
+                    "auth_mode": "oauth",
+                    "message": "Already connected to YouTube Music via OAuth 2.0 (Auto-Refresh)!",
+                }
+            return {"status": "error", "success": False, "error": "No active OAuth login session. Please generate a new code."}
+
+        target_code = (device_code or pending.get("device_code") or "").strip()
+        if not target_code:
+            return {"status": "error", "success": False, "error": "Missing device_code."}
+
+        if time.time() > pending.get("expires_at", 0):
+            self._pending_oauth = None
+            return {"status": "expired", "success": False, "error": "Login code expired. Please generate a new code."}
+
+        try:
+            creds = OAuthCredentials(
+                client_id=pending["client_id"],
+                client_secret=pending["client_secret"],
+            )
+            raw_token = creds.token_from_code(target_code)
+
+            if not isinstance(raw_token, dict):
+                return {"status": "error", "success": False, "error": "Unexpected response from Google OAuth."}
+
+            if "error" in raw_token:
+                err = raw_token.get("error")
+                if err == "authorization_pending":
+                    return {"status": "pending", "success": False}
+                if err == "slow_down":
+                    return {"status": "slow_down", "success": False}
+                if err == "expired_token":
+                    self._pending_oauth = None
+                    return {"status": "expired", "success": False, "error": "Login code expired. Please generate a new code."}
+                if err == "access_denied":
+                    self._pending_oauth = None
+                    return {"status": "denied", "success": False, "error": "Access was denied during Google login."}
+                err_desc = raw_token.get("error_description") or err
+                return {"status": "error", "success": False, "error": f"OAuth error: {err_desc}"}
+
+            if not raw_token.get("access_token") or not raw_token.get("refresh_token"):
+                return {
+                    "status": "error",
+                    "success": False,
+                    "error": "Google did not return a refresh_token. Please try generating a new login code.",
+                }
+
+            # Persist token in ytmusicapi RefreshingToken format
+            refresh_token_expires_in = raw_token.get("refresh_token_expires_in", raw_token.get("expires_in", 3600))
+            ref_token = RefreshingToken(
+                credentials=creds,
+                access_token=raw_token["access_token"],
+                refresh_token=raw_token["refresh_token"],
+                scope=raw_token.get("scope", "https://www.googleapis.com/auth/youtube"),
+                token_type=raw_token.get("token_type", "Bearer"),
+                expires_in=refresh_token_expires_in,
+            )
+            ref_token.update(raw_token)
+            ref_token.local_cache = Path(YTMUSIC_OAUTH_FILE)
+
+            # Update app settings to prefer OAuth
+            settings = get_settings()
+            settings.ytmusic_auth_method = "oauth"
+            settings.ytmusic_oauth_client_id = pending["client_id"]
+            settings.ytmusic_oauth_client_secret = pending["client_secret"]
+            settings.ytmusic_is_connected = True
+            save_settings(settings)
+
+            self._pending_oauth = None
+            self._init_client()
+
+            if self.is_authenticated():
+                return {
+                    "status": "connected",
+                    "success": True,
+                    "auth_mode": "oauth",
+                    "message": "Successfully connected to YouTube Music via OAuth 2.0 (Auto-Refresh)!",
+                }
+            else:
+                return {
+                    "status": "error",
+                    "success": False,
+                    "error": "Token saved, but verification with YouTube Music failed. Make sure the selected Google account has a YouTube Music channel.",
+                }
+        except Exception as e:
+            logger.error(f"poll_oauth_device_flow failed: {e}")
+            return {"status": "error", "success": False, "error": str(e)}
+
+    def cancel_oauth_device_flow(self):
+        self._pending_oauth = None
+
+    def disconnect_auth(self, clear_credentials: bool = False) -> Dict[str, Any]:
+        """
+        Disconnects active YouTube Music session (removes saved token/header files).
+        Keeps OAuth Client ID/Secret by default so re-login with another account is instant.
+        """
+        self._pending_oauth = None
+        for path in [YTMUSIC_OAUTH_FILE, YTMUSIC_AUTH_FILE]:
+            if os.path.exists(path):
+                try:
+                    os.remove(path)
+                except Exception as e:
+                    logger.warning(f"Could not remove {path}: {e}")
+
+        settings = get_settings()
+        settings.ytmusic_is_connected = False
+        if clear_credentials:
+            settings.ytmusic_oauth_client_id = ""
+            settings.ytmusic_oauth_client_secret = ""
+        save_settings(settings)
+
+        self._init_client()
+        return {"success": True, "message": "Disconnected from YouTube Music."}
 
     def setup_browser_headers(self, raw_headers_text: str) -> Dict[str, Any]:
         """
@@ -102,12 +553,17 @@ class YTMusicSyncService:
             with open(YTMUSIC_AUTH_FILE, "w", encoding="utf-8") as f:
                 json.dump(normalized, f, indent=2)
 
+            settings = get_settings()
+            settings.ytmusic_auth_method = "browser"
+            save_settings(settings)
+
             self._init_client()
             if self.is_authenticated():
                 settings = get_settings()
                 settings.ytmusic_is_connected = True
+                settings.ytmusic_auth_method = "browser"
                 save_settings(settings)
-                return {"success": True, "message": "Successfully connected to YouTube Music!"}
+                return {"success": True, "auth_mode": "browser", "message": "Successfully connected to YouTube Music via Browser Headers!"}
             else:
                 return {"success": False, "error": "Authentication failed. The cookie/authorization might be expired."}
         except Exception as e:
@@ -121,25 +577,29 @@ class YTMusicSyncService:
         if not self._ytmusic:
             self._init_client()
 
+        search_client = self._search_ytmusic if self._auth_mode == "oauth" and self._search_ytmusic else self._ytmusic
+        if not search_client:
+            return None
+
         if track.matched_yt_id and track.source_platform == "youtube":
             return track.matched_yt_id, track.matched_yt_title or track.title
 
-        query = f"{track.artist} - {track.title}".strip()
+        query = f"{track.artist} {track.title}".strip()
         try:
             # 1. Search filter: songs
-            results = self._ytmusic.search(query, filter="songs", limit=3)
+            results = search_client.search(query, filter="songs", limit=3)
             if results:
                 top = results[0]
                 return top.get("videoId"), f"{top.get('artists', [{}])[0].get('name', '')} - {top.get('title', '')}"
 
             # 2. Search filter: videos
-            video_results = self._ytmusic.search(query, filter="videos", limit=3)
+            video_results = search_client.search(query, filter="videos", limit=3)
             if video_results:
                 top = video_results[0]
                 return top.get("videoId"), f"{top.get('artists', [{}])[0].get('name', '')} - {top.get('title', '')}"
 
             # 3. Generic search
-            gen_results = self._ytmusic.search(query, limit=3)
+            gen_results = search_client.search(query, limit=3)
             for res in gen_results:
                 if res.get("videoId"):
                     return res.get("videoId"), res.get("title", "")
@@ -158,7 +618,7 @@ class YTMusicSyncService:
 
         # Check existing user playlists
         try:
-            user_playlists = self._ytmusic.get_library_playlists(limit=100)
+            user_playlists = self.get_library_playlists(limit=100)
             for p in user_playlists:
                 if p.get("title", "").strip().lower() == title.strip().lower():
                     return p["playlistId"]

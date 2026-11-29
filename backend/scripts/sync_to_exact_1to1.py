@@ -17,7 +17,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("sync_1to1")
 
-EXPORTIFY_DIR = r"C:\Users\VICTUS 16\Documents\exportify"
+EXPORTIFY_DIR = os.path.join(os.path.expanduser("~"), "Documents", "exportify")
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
 CACHE_FILE = os.path.join(DATA_DIR, "yt_match_cache.json")
 SUMMARY_FILE = os.path.join(DATA_DIR, "exportify_sync_summary.json")
@@ -119,7 +119,49 @@ def main():
             else:
                 logger.warning(f"No match for row: {artist} - {title}")
 
-        # 3. Calculate missing instances to achieve exact 1:1 match
+        # 3. Detect and handle over-populated playlists (bloated by accidental duplicate syncs)
+        if len(current_vids) > target_total_rows:
+            logger.warning(
+                f"Playlist '{pl_title}' is over-populated ({len(current_vids)} tracks on YT vs {target_total_rows} in CSV)! "
+                f"Rebuilding cleanly to guarantee exact 1:1 match..."
+            )
+            try:
+                # Create a fresh replacement playlist
+                desc = f"Curated playlist '{file_base}' synced with SoundSort AI. Total tracks: {target_total_rows}."
+                new_pl_id = yt_service._ytmusic.create_playlist(
+                    title=pl_title,
+                    description=desc,
+                    privacy_status="PRIVATE"
+                )
+                logger.info(f"Created clean replacement playlist for '{pl_title}' (New ID: {new_pl_id})")
+
+                # Add exact target tracks
+                added_new = yt_service.add_playlist_items(new_pl_id, target_vids, duplicates=True)
+                logger.info(f"Populated new playlist with {added_new}/{len(target_vids)} tracks.")
+
+                # Delete the old bloated playlist
+                try:
+                    yt_service._ytmusic.delete_playlist(pl_id)
+                    logger.info(f"Deleted old bloated playlist (Old ID: {pl_id})")
+                except Exception as del_err:
+                    logger.warning(f"Could not delete old playlist {pl_id}: {del_err}")
+
+                item["playlist_id"] = new_pl_id
+                item["playlist_url"] = f"https://music.youtube.com/playlist?list={new_pl_id}"
+                item["total_tracks"] = target_total_rows
+                item["added"] = added_new
+                item["unmatched"] = max(0, target_total_rows - added_new)
+                updated_summary.append(item)
+
+                with open(SUMMARY_FILE, "w", encoding="utf-8") as f:
+                    json.dump(updated_summary + summary_list[len(updated_summary):], f, indent=2)
+
+                time.sleep(1)
+                continue
+            except Exception as rebuild_err:
+                logger.error(f"Failed to cleanly rebuild playlist '{pl_title}': {rebuild_err}")
+
+        # 4. Calculate missing instances to achieve exact 1:1 match
         target_counter = Counter(target_vids)
         current_counter = Counter(current_vids)
 
@@ -131,7 +173,7 @@ def main():
 
         logger.info(f"Target count: {len(target_vids)} | Current YT count: {len(current_vids)} | Need to add: {len(to_add_vids)}")
 
-        # 4. Add missing items if needed
+        # 5. Add missing items if needed
         added_in_this_step = 0
         if to_add_vids:
             logger.info(f"Adding {len(to_add_vids)} tracks to reach 1:1 match for '{pl_title}'...")

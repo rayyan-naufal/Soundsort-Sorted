@@ -49,6 +49,17 @@ class SettingsUpdateRequest(BaseModel):
 class YTAuthRequest(BaseModel):
     headers_raw: str
 
+class YTOAuthStartRequest(BaseModel):
+    client_id: Optional[str] = None
+    client_secret: Optional[str] = None
+    client_json: Optional[str] = None
+
+class YTOAuthPollRequest(BaseModel):
+    device_code: Optional[str] = None
+
+class YTDisconnectRequest(BaseModel):
+    clear_credentials: bool = False
+
 class ClassifyRequest(BaseModel):
     track_ids: Optional[List[str]] = None
     only_uncategorized: bool = True
@@ -92,6 +103,7 @@ def get_system_status():
     return {
         "gemini_configured": bool(settings.gemini_api_key),
         "ytmusic_connected": is_yt_connected,
+        "ytmusic_auth_mode": yt_sync.get_auth_mode() if is_yt_connected else "none",
         "total_tracks": total_tracks,
         "classified_tracks": classified_tracks,
         "synced_tracks": synced_tracks,
@@ -99,20 +111,30 @@ def get_system_status():
         "subgenres": sorted(unique_subgenres)
     }
 
+def _mask_secret(val: str) -> str:
+    if not val:
+        return ""
+    if len(val) > 12:
+        return val[:6] + "..." + val[-4:]
+    return "******"
+
 @app.get("/api/settings")
 def api_get_settings():
     settings = get_settings()
-    # Mask API key for UI safety if set
-    masked_key = ""
-    if settings.gemini_api_key:
-        masked_key = settings.gemini_api_key[:6] + "..." + settings.gemini_api_key[-4:] if len(settings.gemini_api_key) > 10 else "******"
-    
+    is_yt_connected = yt_sync.is_authenticated()
+
     return {
         "has_gemini_key": bool(settings.gemini_api_key),
-        "masked_gemini_key": masked_key,
+        "masked_gemini_key": _mask_secret(settings.gemini_api_key),
         "gemini_model": settings.gemini_model,
         "playlist_prefix": settings.playlist_prefix,
-        "ytmusic_connected": yt_sync.is_authenticated()
+        "ytmusic_connected": is_yt_connected,
+        "ytmusic_auth_mode": yt_sync.get_auth_mode() if is_yt_connected else "none",
+        "ytmusic_auth_method": settings.ytmusic_auth_method,
+        "has_oauth_client_id": bool(settings.ytmusic_oauth_client_id),
+        "masked_oauth_client_id": _mask_secret(settings.ytmusic_oauth_client_id),
+        "has_oauth_client_secret": bool(settings.ytmusic_oauth_client_secret),
+        "masked_oauth_client_secret": _mask_secret(settings.ytmusic_oauth_client_secret),
     }
 
 @app.post("/api/settings")
@@ -134,6 +156,30 @@ def api_setup_ytmusic(req: YTAuthRequest):
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=result.get("error", "Failed to setup YT Music auth"))
     return result
+
+@app.post("/api/ytmusic/oauth/start")
+def api_start_ytmusic_oauth(req: YTOAuthStartRequest):
+    result = yt_sync.start_oauth_device_flow(
+        client_id=req.client_id,
+        client_secret=req.client_secret,
+        client_json=req.client_json,
+    )
+    if not result.get("success"):
+        raise HTTPException(status_code=400, detail=result.get("error", "Failed to start OAuth login"))
+    return result
+
+@app.post("/api/ytmusic/oauth/poll")
+def api_poll_ytmusic_oauth(req: YTOAuthPollRequest):
+    return yt_sync.poll_oauth_device_flow(device_code=req.device_code)
+
+@app.post("/api/ytmusic/oauth/cancel")
+def api_cancel_ytmusic_oauth():
+    yt_sync.cancel_oauth_device_flow()
+    return {"success": True}
+
+@app.post("/api/ytmusic/disconnect")
+def api_disconnect_ytmusic(req: YTDisconnectRequest = YTDisconnectRequest()):
+    return yt_sync.disconnect_auth(clear_credentials=req.clear_credentials)
 
 @app.get("/api/tracks")
 def api_get_tracks(main_genre: Optional[str] = None, sub_genre: Optional[str] = None, search: Optional[str] = None):
@@ -202,8 +248,8 @@ def api_import_yt_likes(limit: Optional[int] = None):
         raise HTTPException(status_code=400, detail="YouTube Music is not connected. Please connect in Settings.")
     
     try:
-        # If limit is None, ytmusicapi fetches all pages until exhausted
-        liked_data = yt_sync._ytmusic.get_liked_songs(limit=limit)
+        # If limit is None, fetches all pages until exhausted
+        liked_data = yt_sync.get_liked_songs(limit=limit)
         tracks_data = liked_data.get("tracks", [])
         
         extracted: List[TrackItem] = []

@@ -417,28 +417,110 @@ Overmono - Good Lies" rows="4"></textarea>
             <h4>2. YouTube Music Connection</h4>
             <p class="section-desc">Allows automatic creation and real-time syncing of playlists directly to your account.</p>
             
-            <div class="auth-status-indicator" id="ytAuthIndicator">
-              <span class="auth-status-badge badge-disconnected">&times; Not Connected</span>
+            <div class="auth-status-row">
+              <div class="auth-status-indicator" id="ytAuthIndicator">
+                <span class="auth-status-badge badge-disconnected">&times; Not Connected</span>
+              </div>
+              <button id="btnDisconnectYT" class="btn btn-outline-danger btn-xs hidden" type="button" title="Disconnect to switch Google account">Disconnect / Switch Account</button>
             </div>
 
-            <div class="form-group">
-              <label for="inputYtHeaders">Browser Request Headers / Cookie</label>
-              <textarea id="inputYtHeaders" rows="3" placeholder="Paste Request Headers or Cookie from music.youtube.com network tab..."></textarea>
+            <!-- Auth Method Switcher -->
+            <div class="auth-method-tabs" role="tablist">
+              <button type="button" class="auth-tab-btn active" id="tabAuthOAuth" data-auth-tab="oauth">
+                🔑 OAuth 2.0 <span class="tab-pill-rec">Recommended</span>
+              </button>
+              <button type="button" class="auth-tab-btn" id="tabAuthBrowser" data-auth-tab="browser">
+                🍪 Browser Headers
+              </button>
+            </div>
+
+            <!-- Panel 1: OAuth 2.0 (Auto-Refresh) -->
+            <div id="ytOAuthPanel" class="auth-tab-panel">
+              <div class="oauth-json-import-row">
+                <input type="file" id="oauthJsonFileInput" accept=".json" style="display: none;">
+                <span class="oauth-json-hint">Punya file JSON dari Google Cloud?</span>
+                <button type="button" id="btnImportOAuthJson" class="btn btn-secondary btn-xs">📄 Import client_secret.json</button>
+              </div>
+
+              <div class="form-group">
+                <label for="inputOAuthClientId">Google OAuth Client ID</label>
+                <input type="text" id="inputOAuthClientId" placeholder="xxxx.apps.googleusercontent.com (leave blank to keep saved)">
+              </div>
+
+              <div class="form-group">
+                <label for="inputOAuthClientSecret">Google OAuth Client Secret</label>
+                <input type="password" id="inputOAuthClientSecret" placeholder="GOCSPX-... (leave blank to keep saved)">
+              </div>
+
+              <button type="button" id="btnStartOAuth" class="btn btn-gradient btn-full">
+                <span class="spinner hidden" id="oauthStartSpinner"></span>
+                <span id="btnStartOAuthText">🔑 Generate Google Login Code</span>
+              </button>
+
+              <!-- Active Device Login Card (Shown after generating code) -->
+              <div id="oauthDeviceCard" class="oauth-device-card hidden">
+                <div class="oauth-device-header">
+                  <span class="oauth-step-badge">STEP 2: APPROVE IN GOOGLE</span>
+                  <span class="oauth-timer" id="oauthCountdownText">Expires in 30:00</span>
+                </div>
+                <p class="oauth-device-desc">
+                  Buka link di bawah, login pakai <strong>akun YouTube Music kamu</strong>, lalu masukkan kode ini:
+                </p>
+                <div class="oauth-code-box">
+                  <span id="oauthUserCode" class="oauth-user-code">---- ----</span>
+                  <button type="button" id="btnCopyOAuthCode" class="btn btn-secondary btn-xs">📋 Copy</button>
+                </div>
+                <div class="oauth-device-actions">
+                  <a id="linkOAuthVerify" href="https://www.google.com/device" target="_blank" rel="noopener" class="btn btn-primary btn-sm">
+                    Open google.com/device ↗
+                  </a>
+                  <button type="button" id="btnCheckOAuthNow" class="btn btn-secondary btn-sm">✓ Check Now</button>
+                  <button type="button" id="btnCancelOAuth" class="btn btn-ghost btn-sm">Cancel</button>
+                </div>
+                <div class="oauth-poll-status" id="oauthPollStatus">
+                  <span class="oauth-poll-dot"></span>
+                  <span id="oauthPollStatusText">Waiting for Google approval... (auto-checking)</span>
+                </div>
+                <small class="help-text" style="margin-top: 8px;">
+                  💡 Jika muncul peringatan <em>"Google hasn't verified this app"</em>, klik <strong>Advanced</strong> &rarr; <strong>Go to App (unsafe)</strong> &rarr; <strong>Continue</strong>.
+                </small>
+              </div>
+
               <div class="guide-accordion">
                 <details>
-                  <summary>How to get YT Music headers (1 minute guide)</summary>
+                  <summary>Panduan cepat setup Google Cloud OAuth (sekali seumur hidup)</summary>
                   <ol class="guide-steps">
-                    <li>Buka <a href="https://music.youtube.com" target="_blank" rel="noopener">music.youtube.com</a> di browser dan pastikan login.</li>
-                    <li>Buka Developer Tools (tekan <code>F12</code>) lalu klik tab <strong>Network</strong>.</li>
-                    <li>Klik sembarang lagu atau playlist di YouTube Music agar ada request jaringan.</li>
-                    <li>Cari request bernama <code>browse</code> atau <code>search</code> di daftar network.</li>
-                    <li>Klik kanan request tersebut &rarr; <strong>Copy &rarr; Copy Request Headers</strong> (atau copy isi <code>Cookie</code> dan <code>Authorization</code>).</li>
-                    <li>Paste ke dalam kotak teks di atas lalu klik <strong>Connect YouTube Music</strong>.</li>
+                    <li>Buka <a href="https://console.cloud.google.com/" target="_blank" rel="noopener">Google Cloud Console</a> &rarr; buat Project baru.</li>
+                    <li>Menu <strong>APIs &amp; Services &rarr; Library</strong> &rarr; aktifkan <strong>YouTube Data API v3</strong>.</li>
+                    <li>Menu <strong>OAuth consent screen / Audience</strong> &rarr; pilih <strong>External</strong> &rarr; klik <strong>Publish App</strong> (wajib agar token tidak expire tiap 7 hari).</li>
+                    <li>Menu <strong>Clients / Credentials &rarr; Create OAuth Client ID</strong> &rarr; Application type wajib pilih <strong>TVs and Limited Input devices</strong>.</li>
+                    <li>Copy <strong>Client ID</strong> &amp; <strong>Client Secret</strong> (atau klik <strong>Import client_secret.json</strong> di atas), lalu klik <strong>Generate Google Login Code</strong>.</li>
                   </ol>
                 </details>
               </div>
             </div>
-            <button id="btnConnectYT" class="btn btn-secondary btn-full">Connect YouTube Music</button>
+
+            <!-- Panel 2: Browser Headers (Legacy) -->
+            <div id="ytBrowserPanel" class="auth-tab-panel hidden">
+              <div class="form-group">
+                <label for="inputYtHeaders">Browser Request Headers / Cookie</label>
+                <textarea id="inputYtHeaders" rows="3" placeholder="Paste Request Headers or Cookie from music.youtube.com network tab..."></textarea>
+                <div class="guide-accordion">
+                  <details>
+                    <summary>How to get YT Music headers (1 minute guide)</summary>
+                    <ol class="guide-steps">
+                      <li>Buka <a href="https://music.youtube.com" target="_blank" rel="noopener">music.youtube.com</a> di browser dan pastikan login.</li>
+                      <li>Buka Developer Tools (tekan <code>F12</code>) lalu klik tab <strong>Network</strong>.</li>
+                      <li>Klik sembarang lagu atau playlist di YouTube Music agar ada request jaringan.</li>
+                      <li>Cari request bernama <code>browse</code> atau <code>search</code> di daftar network.</li>
+                      <li>Klik kanan request tersebut &rarr; <strong>Copy &rarr; Copy Request Headers</strong> (atau copy isi <code>Cookie</code> dan <code>Authorization</code>).</li>
+                      <li>Paste ke dalam kotak teks di atas lalu klik <strong>Connect YouTube Music</strong>.</li>
+                    </ol>
+                  </details>
+                </div>
+              </div>
+              <button type="button" id="btnConnectYT" class="btn btn-secondary btn-full">Connect via Browser Headers</button>
+            </div>
           </div>
 
           <!-- Section C: Playlist Preferences -->

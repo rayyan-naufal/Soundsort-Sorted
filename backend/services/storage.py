@@ -9,6 +9,7 @@ DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
 DB_FILE = os.path.join(DATA_DIR, "db.json")
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 YTMUSIC_AUTH_FILE = os.path.join(DATA_DIR, "ytmusic_auth.json")
+YTMUSIC_OAUTH_FILE = os.path.join(DATA_DIR, "ytmusic_oauth.json")
 
 os.makedirs(DATA_DIR, exist_ok=True)
 
@@ -36,6 +37,9 @@ class AppSettings(BaseModel):
     gemini_model: str = "gemini-3.7-flash"
     playlist_prefix: str = "SS: "
     ytmusic_is_connected: bool = False
+    ytmusic_auth_method: str = "oauth"  # "oauth" | "browser"
+    ytmusic_oauth_client_id: str = ""
+    ytmusic_oauth_client_secret: str = ""
 
 def get_settings() -> AppSettings:
     if os.path.exists(SETTINGS_FILE):

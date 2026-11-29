@@ -13,6 +13,12 @@ backend/data/
 *auth*.json
 *token*.json
 *credentials*.json
+client_secret*.json
+*secret*.json
+oauth*.json
+*.pem
+*.key
+*.csv
 .env
 .env.*
 *.env

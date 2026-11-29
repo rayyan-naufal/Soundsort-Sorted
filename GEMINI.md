@@ -35,6 +35,14 @@ This document contains critical rules, learnings, and conventions established fo
   ```
 - **Tracking**: Only set `track.is_synced = True` or increment `added_count` for tracks that genuinely returned `STATUS_SUCCEEDED`.
 
+### 1.4 Anti-Bloat & Pre-Sync Verification
+- **Rule**: Never blindly upload full batches into an existing playlist ID without verifying current playlist tracks.
+- **Reason**: If a script is interrupted and re-run on the same playlist with `duplicates=True`, all tracks will be added a second time, bloating the playlist beyond the CSV row count.
+- **Implementation**:
+  - If `current_count == 0`: safe to upload full batch.
+  - If `0 < current_count <= target_count`: compute delta (`Counter(target) - Counter(current)`) and add only missing tracks.
+  - If `current_count > target_count`: automatically rebuild the playlist cleanly (create new, add exact target tracks, delete old bloated playlist).
+
 ---
 
 ## 2. Smart Song Search & Matching Strategy
@@ -66,7 +74,7 @@ When matching Spotify / Exportify CSV songs to YouTube Music:
   - `rn1990s.csv` ➔ `SS: rn1990s`
   - `rn.78s.csv` ➔ `SS: rn.78s`
   - `internieche.csv` ➔ `SS: internieche`
-- **Source Directory**: `C:\Users\VICTUS 16\Documents\exportify`
+- **Source Directory**: `~/Documents/exportify`
 - **Target Count**: Strict **1:1** row matching with the CSV file.
 
 ---
@@ -74,8 +82,9 @@ When matching Spotify / Exportify CSV songs to YouTube Music:
 ## 4. Automation Scripts in `backend/scripts/`
 
 - [`sync_exportify_all.py`](file:///c:/Rayyans/01_Rayyan/Music%20Transfer/backend/scripts/sync_exportify_all.py): Complete pipeline to process all CSVs in the exportify folder, search YouTube Music, create playlists, and add tracks in 50-item chunks.
-- [`sync_to_exact_1to1.py`](file:///c:/Rayyans/01_Rayyan/Music%20Transfer/backend/scripts/sync_to_exact_1to1.py): Verifies current tracks in YouTube Music playlists against CSV rows and adds missing instances (including duplicates) to guarantee a 1:1 match.
+- [`sync_to_exact_1to1.py`](file:///c:/Rayyans/01_Rayyan/Music%20Transfer/backend/scripts/sync_to_exact_1to1.py): Verifies current tracks in YouTube Music playlists against CSV rows and adds only missing instances (including intended duplicates) to guarantee a 1:1 match without creating unwanted duplicate tracks.
 - [`smart_top_up.py`](file:///c:/Rayyans/01_Rayyan/Music%20Transfer/backend/scripts/smart_top_up.py): Recovers previously unmatched or dropped tracks using multi-stage smart search.
+- [`like_songs_from_csv.py`](file:///c:/Rayyans/01_Rayyan/Music%20Transfer/backend/scripts/like_songs_from_csv.py): Cross-references songs in all 15 transferred playlists against `Liked_Songs.csv` and applies thumbs-up (`LIKE`) ratings via `ytmusic.rate_song(videoId, 'LIKE')`. Tracks progress in `backend/data/liked_songs_progress.json`.
 
 ---
 
@@ -84,3 +93,17 @@ When matching Spotify / Exportify CSV songs to YouTube Music:
 - **Auth File**: `backend/data/ytmusic_auth.json` (contains parsed headers/cookies from YouTube Music DevTools).
 - **Session Expiry**: If calls return `Expecting value: line 1 column 1` or 401 errors, prompt the user to update request headers in the web UI (`http://127.0.0.1:8000/api/settings` -> Settings modal).
 - **Check Status**: `yt_service.is_authenticated()` checks connectivity by calling `get_library_playlists(limit=1)`.
+
+---
+
+## 6. Incremental Playlist Updates (Deduplication Rules)
+
+When the user updates CSV files in `~/Documents/exportify`:
+1. **Never Recreate Playlists**: Retain existing YouTube Music playlist IDs mapped in `backend/data/exportify_sync_summary.json`.
+2. **Delta Addition Only**:
+   - Query current tracks directly from the existing YouTube playlist using `ytmusic.get_playlist(pl_id, limit=None)`.
+   - Calculate frequency of each video ID in the updated CSV vs. current playlist (`Counter(target_vids) - Counter(current_vids)`).
+   - Only call `add_playlist_items` for the delta tracks (`tgt_count > cur_count`).
+   - This ensures existing songs are untouched, no duplicate songs are added, and playlists stay 1:1 with updated CSVs.
+3. **Follow-Up Liking**: If new songs are added to playlists that are also present in `Liked_Songs.csv`, run `like_songs_from_csv.py` to like newly added matching tracks.
+

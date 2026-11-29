@@ -17,7 +17,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("sync_exportify")
 
-EXPORTIFY_DIR = r"C:\Users\VICTUS 16\Documents\exportify"
+EXPORTIFY_DIR = os.path.join(os.path.expanduser("~"), "Documents", "exportify")
 CACHE_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "yt_match_cache.json")
 
 def load_cache() -> Dict[str, Optional[Dict[str, str]]]:
@@ -147,13 +147,41 @@ def process_csv_file(
         logger.error(f"Failed to create playlist '{playlist_title}' after 3 attempts.")
         return {"file": file_basename, "error": "Playlist creation failed after retries"}
 
+    # Safety check: if playlist already existed, verify existing tracks to prevent duplicate additions
+    tracks_to_add = list(video_ids)
+    existing_count = 0
+    try:
+        pl_info = yt_service._ytmusic.get_playlist(playlist_id, limit=None)
+        existing_vids = [trk["videoId"] for trk in pl_info.get("tracks", []) if trk and trk.get("videoId")]
+        existing_count = len(existing_vids)
+        if existing_count > 0:
+            logger.info(f"Playlist '{playlist_title}' already contains {existing_count} tracks on YouTube Music.")
+            if existing_count >= len(video_ids):
+                logger.info(f"Playlist is already fully populated ({existing_count}/{len(video_ids)}). Skipping addition to prevent duplicates.")
+                tracks_to_add = []
+            else:
+                # Calculate delta
+                from collections import Counter
+                tgt_counter = Counter(video_ids)
+                cur_counter = Counter(existing_vids)
+                delta_vids = []
+                for vid, tgt_cnt in tgt_counter.items():
+                    cur_cnt = cur_counter.get(vid, 0)
+                    if tgt_cnt > cur_cnt:
+                        delta_vids.extend([vid] * (tgt_cnt - cur_cnt))
+                tracks_to_add = delta_vids
+                logger.info(f"Adding only {len(tracks_to_add)} missing tracks to reach target...")
+    except Exception as check_err:
+        logger.warning(f"Could not check existing playlist contents: {check_err}")
+
     # Add items to playlist in chunks of 50
     added_count = 0
-    if video_ids:
-        logger.info(f"Adding {len(video_ids)} tracks to playlist '{playlist_title}' in chunks...")
-        added_count = yt_service.add_playlist_items(playlist_id, video_ids, duplicates=True)
+    if tracks_to_add:
+        logger.info(f"Adding {len(tracks_to_add)} tracks to playlist '{playlist_title}' in chunks...")
+        added_count = yt_service.add_playlist_items(playlist_id, tracks_to_add, duplicates=True)
         logger.info(f"Successfully added {added_count} tracks to '{playlist_title}'")
 
+    total_in_pl = existing_count + added_count if existing_count > 0 and tracks_to_add else (added_count if not existing_count else existing_count)
     playlist_url = f"https://music.youtube.com/playlist?list={playlist_id}"
     return {
         "file": file_basename,
@@ -162,7 +190,7 @@ def process_csv_file(
         "playlist_url": playlist_url,
         "total_tracks": total_tracks,
         "matched": len(video_ids),
-        "added": added_count,
+        "added": total_in_pl,
         "unmatched": unmatched_count
     }
 

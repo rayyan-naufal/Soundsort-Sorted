@@ -333,6 +333,26 @@ const elements = {
   inputYtHeaders: document.getElementById('inputYtHeaders'),
   btnConnectYT: document.getElementById('btnConnectYT'),
   ytAuthIndicator: document.getElementById('ytAuthIndicator'),
+  btnDisconnectYT: document.getElementById('btnDisconnectYT'),
+  tabAuthOAuth: document.getElementById('tabAuthOAuth'),
+  tabAuthBrowser: document.getElementById('tabAuthBrowser'),
+  ytOAuthPanel: document.getElementById('ytOAuthPanel'),
+  ytBrowserPanel: document.getElementById('ytBrowserPanel'),
+  oauthJsonFileInput: document.getElementById('oauthJsonFileInput'),
+  btnImportOAuthJson: document.getElementById('btnImportOAuthJson'),
+  inputOAuthClientId: document.getElementById('inputOAuthClientId'),
+  inputOAuthClientSecret: document.getElementById('inputOAuthClientSecret'),
+  btnStartOAuth: document.getElementById('btnStartOAuth'),
+  oauthStartSpinner: document.getElementById('oauthStartSpinner'),
+  btnStartOAuthText: document.getElementById('btnStartOAuthText'),
+  oauthDeviceCard: document.getElementById('oauthDeviceCard'),
+  oauthCountdownText: document.getElementById('oauthCountdownText'),
+  oauthUserCode: document.getElementById('oauthUserCode'),
+  btnCopyOAuthCode: document.getElementById('btnCopyOAuthCode'),
+  linkOAuthVerify: document.getElementById('linkOAuthVerify'),
+  btnCheckOAuthNow: document.getElementById('btnCheckOAuthNow'),
+  btnCancelOAuth: document.getElementById('btnCancelOAuth'),
+  oauthPollStatusText: document.getElementById('oauthPollStatusText'),
   inputPlaylistPrefix: document.getElementById('inputPlaylistPrefix'),
   btnSaveSettings: document.getElementById('btnSaveSettings'),
 
@@ -406,7 +426,8 @@ async function loadStatus() {
 
     // Update Status Chips
     updateChip(elements.geminiStatusChip, data.gemini_configured, 'Gemini AI Ready', 'Gemini Not Set');
-    updateChip(elements.ytStatusChip, data.ytmusic_connected, 'YT Music Connected', 'YT Music Offline');
+    const ytOnlineLabel = data.ytmusic_auth_mode === 'oauth' ? 'YT Music (OAuth)' : 'YT Music Connected';
+    updateChip(elements.ytStatusChip, data.ytmusic_connected, ytOnlineLabel, 'YT Music Offline');
 
     // Update Stats Counters with percentages
     const total = data.total_tracks || 0;
@@ -454,8 +475,18 @@ async function loadSettings() {
     if (data.masked_gemini_key) {
       elements.inputGeminiKey.placeholder = `Current Key: ${data.masked_gemini_key}`;
     }
+    if (elements.inputOAuthClientId) {
+      elements.inputOAuthClientId.placeholder = data.masked_oauth_client_id
+        ? `Saved Client ID: ${data.masked_oauth_client_id}`
+        : 'xxxx.apps.googleusercontent.com';
+    }
+    if (elements.inputOAuthClientSecret) {
+      elements.inputOAuthClientSecret.placeholder = data.masked_oauth_client_secret
+        ? `Saved Secret: ${data.masked_oauth_client_secret}`
+        : 'GOCSPX-...';
+    }
 
-    updateYTAuthBadge(data.ytmusic_connected);
+    updateYTAuthBadge(data.ytmusic_connected, data.ytmusic_auth_mode);
   } catch (err) {
     console.error('Failed to load settings:', err);
   }
@@ -1132,11 +1163,16 @@ function updateChip(chipEl, isOnline, onlineText, offlineText) {
   }
 }
 
-function updateYTAuthBadge(isConnected) {
+function updateYTAuthBadge(isConnected, authMode = 'none') {
   if (isConnected) {
-    elements.ytAuthIndicator.innerHTML = '<span class="auth-status-badge badge-connected">✓ Connected to YouTube Music</span>';
+    const modeLabel = authMode === 'oauth'
+      ? '✓ Connected via OAuth 2.0 (Auto-Refresh)'
+      : '✓ Connected via Browser Cookies';
+    elements.ytAuthIndicator.innerHTML = `<span class="auth-status-badge badge-connected">${modeLabel}</span>`;
+    elements.btnDisconnectYT?.classList.remove('hidden');
   } else {
     elements.ytAuthIndicator.innerHTML = '<span class="auth-status-badge badge-disconnected">&times; Not Connected</span>';
+    elements.btnDisconnectYT?.classList.add('hidden');
   }
 }
 
@@ -2063,7 +2099,235 @@ async function handleConnectYT() {
     showToast(err.message, 'error');
   } finally {
     elements.btnConnectYT.disabled = false;
-    elements.btnConnectYT.textContent = 'Connect YouTube Music';
+    elements.btnConnectYT.textContent = 'Connect via Browser Headers';
+  }
+}
+
+// ==========================================================================
+// YouTube Music OAuth 2.0 Device Flow Handlers
+// ==========================================================================
+let oauthPollTimer = null;
+let oauthCountdownTimer = null;
+let oauthDeviceCode = null;
+let oauthExpiresAt = 0;
+let oauthPollIntervalMs = 5000;
+
+function switchAuthTab(tabName) {
+  const isOAuth = tabName === 'oauth';
+  elements.tabAuthOAuth?.classList.toggle('active', isOAuth);
+  elements.tabAuthBrowser?.classList.toggle('active', !isOAuth);
+  elements.ytOAuthPanel?.classList.toggle('hidden', !isOAuth);
+  elements.ytBrowserPanel?.classList.toggle('hidden', isOAuth);
+}
+
+function stopOAuthPolling(hideCard = false) {
+  if (oauthPollTimer) {
+    clearTimeout(oauthPollTimer);
+    oauthPollTimer = null;
+  }
+  if (oauthCountdownTimer) {
+    clearInterval(oauthCountdownTimer);
+    oauthCountdownTimer = null;
+  }
+  if (hideCard) {
+    oauthDeviceCode = null;
+    elements.oauthDeviceCard?.classList.add('hidden');
+  }
+}
+
+function updateOAuthCountdown() {
+  if (!elements.oauthCountdownText) return;
+  const remaining = Math.max(0, Math.floor((oauthExpiresAt - Date.now()) / 1000));
+  const mins = String(Math.floor(remaining / 60)).padStart(2, '0');
+  const secs = String(remaining % 60).padStart(2, '0');
+  elements.oauthCountdownText.textContent = `Expires in ${mins}:${secs}`;
+  if (remaining <= 0) {
+    stopOAuthPolling(false);
+    if (elements.oauthPollStatusText) {
+      elements.oauthPollStatusText.textContent = 'Code expired. Click Generate Google Login Code to try again.';
+    }
+  }
+}
+
+async function handleImportOAuthJson(event) {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const section = parsed.installed || parsed.web || parsed;
+    const cid = section?.client_id?.trim() || '';
+    const csec = section?.client_secret?.trim() || '';
+    if (!cid || !csec) {
+      showToast('File JSON tidak mengandung client_id dan client_secret.', 'error');
+      return;
+    }
+    elements.inputOAuthClientId.value = cid;
+    elements.inputOAuthClientSecret.value = csec;
+    playUiSound('import');
+    showToast('Client ID & Secret berhasil diisi dari file JSON!', 'success');
+  } catch (err) {
+    showToast('Gagal membaca file JSON OAuth: ' + err.message, 'error');
+  } finally {
+    event.target.value = '';
+  }
+}
+
+async function handleStartOAuth() {
+  const clientId = elements.inputOAuthClientId?.value.trim() || '';
+  const clientSecret = elements.inputOAuthClientSecret?.value.trim() || '';
+
+  const hasSaved = state.settings?.has_oauth_client_id && state.settings?.has_oauth_client_secret;
+  if ((!clientId || !clientSecret) && !hasSaved) {
+    showToast('Masukkan Google OAuth Client ID & Client Secret (atau import client_secret.json).', 'info');
+    return;
+  }
+
+  stopOAuthPolling(false);
+  elements.btnStartOAuth.disabled = true;
+  elements.oauthStartSpinner?.classList.remove('hidden');
+  if (elements.btnStartOAuthText) elements.btnStartOAuthText.textContent = 'Generating code...';
+
+  try {
+    const res = await fetch(`${API_BASE}/ytmusic/oauth/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_id: clientId || undefined,
+        client_secret: clientSecret || undefined
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || 'Failed to generate OAuth device code');
+
+    oauthDeviceCode = data.device_code;
+    oauthPollIntervalMs = Math.max((data.interval || 5) * 1000, 4000);
+    oauthExpiresAt = Date.now() + (data.expires_in || 1800) * 1000;
+
+    if (elements.oauthUserCode) elements.oauthUserCode.textContent = data.user_code;
+    if (elements.linkOAuthVerify) {
+      elements.linkOAuthVerify.href = data.verification_url_complete || data.verification_url || 'https://www.google.com/device';
+    }
+    if (elements.oauthPollStatusText) {
+      elements.oauthPollStatusText.textContent = 'Waiting for Google approval... (auto-checking)';
+    }
+
+    elements.oauthDeviceCard?.classList.remove('hidden');
+    elements.inputOAuthClientId.value = '';
+    elements.inputOAuthClientSecret.value = '';
+    await loadSettings();
+
+    playUiSound('import');
+    showToast('Login code ready! Buka google.com/device dan masukkan kodenya.', 'info');
+
+    updateOAuthCountdown();
+    oauthCountdownTimer = setInterval(updateOAuthCountdown, 1000);
+    scheduleOAuthPoll();
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    elements.btnStartOAuth.disabled = false;
+    elements.oauthStartSpinner?.classList.add('hidden');
+    if (elements.btnStartOAuthText) elements.btnStartOAuthText.textContent = '🔑 Generate Google Login Code';
+  }
+}
+
+function scheduleOAuthPoll() {
+  if (!oauthDeviceCode) return;
+  if (oauthPollTimer) {
+    clearTimeout(oauthPollTimer);
+    oauthPollTimer = null;
+  }
+  oauthPollTimer = setTimeout(() => pollOAuthStatus(false), oauthPollIntervalMs);
+}
+
+async function pollOAuthStatus(manual = false) {
+  if (!oauthDeviceCode) return;
+  if (oauthPollTimer) {
+    clearTimeout(oauthPollTimer);
+    oauthPollTimer = null;
+  }
+  if (manual && elements.btnCheckOAuthNow) {
+    elements.btnCheckOAuthNow.disabled = true;
+    elements.btnCheckOAuthNow.textContent = 'Checking...';
+  }
+
+  try {
+    const res = await fetch(`${API_BASE}/ytmusic/oauth/poll`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_code: oauthDeviceCode })
+    });
+    const data = await res.json();
+
+    if (data.status === 'connected' && data.success) {
+      stopOAuthPolling(true);
+      playUiSound('success');
+      showToast('Connected to YouTube Music via OAuth 2.0 (Auto-Refresh)!', 'success');
+      await loadSettings();
+      await loadStatus();
+      return;
+    }
+
+    if (data.status === 'pending') {
+      if (manual) {
+        showToast('Belum disetujui di Google. Selesaikan login di google.com/device lalu coba lagi.', 'info');
+      }
+      scheduleOAuthPoll();
+      return;
+    }
+
+    if (data.status === 'slow_down') {
+      oauthPollIntervalMs = Math.min(oauthPollIntervalMs + 3000, 15000);
+      scheduleOAuthPoll();
+      return;
+    }
+
+    // expired / denied / error
+    stopOAuthPolling(false);
+    if (elements.oauthPollStatusText) {
+      elements.oauthPollStatusText.textContent = data.error || 'OAuth login failed.';
+    }
+    showToast(data.error || 'OAuth login failed.', 'error');
+  } catch (err) {
+    if (manual) {
+      showToast('Network error while checking OAuth status.', 'error');
+    }
+    scheduleOAuthPoll();
+  } finally {
+    if (manual && elements.btnCheckOAuthNow) {
+      elements.btnCheckOAuthNow.disabled = false;
+      elements.btnCheckOAuthNow.textContent = '✓ Check Now';
+    }
+  }
+}
+
+async function handleCancelOAuth() {
+  stopOAuthPolling(true);
+  try {
+    await fetch(`${API_BASE}/ytmusic/oauth/cancel`, { method: 'POST' });
+  } catch (_) {}
+  playUiSound('click');
+}
+
+async function handleDisconnectYT() {
+  if (!confirm('Disconnect YouTube Music session? (Saved OAuth Client ID/Secret will be kept so you can easily reconnect with another Google account.)')) {
+    return;
+  }
+  stopOAuthPolling(true);
+  try {
+    const res = await fetch(`${API_BASE}/ytmusic/disconnect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clear_credentials: false })
+    });
+    if (!res.ok) throw new Error('Failed to disconnect');
+    playUiSound('delete');
+    showToast('YouTube Music disconnected. Kamu bisa login ulang dengan akun lain.', 'info');
+    await loadSettings();
+    await loadStatus();
+  } catch (err) {
+    showToast(err.message, 'error');
   }
 }
 
@@ -2076,6 +2340,9 @@ function openModal(modalId) {
 
 function closeModal(modalId) {
   document.getElementById(modalId)?.classList.add('hidden');
+  if (modalId === 'settingsModal') {
+    stopOAuthPolling(false);
+  }
 }
 
 function closeAllModals() {
@@ -2375,6 +2642,25 @@ function setupEventListeners() {
   // Settings Save & Connect
   elements.btnSaveSettings.addEventListener('click', handleSaveSettings);
   elements.btnConnectYT.addEventListener('click', handleConnectYT);
+  elements.btnDisconnectYT?.addEventListener('click', handleDisconnectYT);
+  elements.tabAuthOAuth?.addEventListener('click', () => { switchAuthTab('oauth'); playUiSound('click'); });
+  elements.tabAuthBrowser?.addEventListener('click', () => { switchAuthTab('browser'); playUiSound('click'); });
+  elements.btnImportOAuthJson?.addEventListener('click', () => elements.oauthJsonFileInput?.click());
+  elements.oauthJsonFileInput?.addEventListener('change', handleImportOAuthJson);
+  elements.btnStartOAuth?.addEventListener('click', handleStartOAuth);
+  elements.btnCheckOAuthNow?.addEventListener('click', () => pollOAuthStatus(true));
+  elements.btnCancelOAuth?.addEventListener('click', handleCancelOAuth);
+  elements.btnCopyOAuthCode?.addEventListener('click', async () => {
+    const code = elements.oauthUserCode?.textContent?.trim();
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(code);
+      playUiSound('click');
+      showToast(`Code "${code}" copied to clipboard!`, 'success');
+    } catch (_) {
+      showToast('Select and copy the code manually.', 'info');
+    }
+  });
 
   // Merge Subgenres
   elements.btnConfirmMerge.addEventListener('click', handleConfirmMerge);

@@ -16,7 +16,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("smart_top_up")
 
-EXPORTIFY_DIR = r"C:\Users\VICTUS 16\Documents\exportify"
+EXPORTIFY_DIR = os.path.join(os.path.expanduser("~"), "Documents", "exportify")
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
 CACHE_FILE = os.path.join(DATA_DIR, "yt_match_cache.json")
 SUMMARY_FILE = os.path.join(DATA_DIR, "exportify_sync_summary.json")
